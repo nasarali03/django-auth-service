@@ -27,7 +27,7 @@ class UserLoginView(APIView):
     POST /api/auth/login/
     """
     permission_classes = [AllowAny]
-    
+    serializer_class = UserLoginSerializer
     def post(self, request):
         """
         Authenticate user and send OTP
@@ -50,7 +50,7 @@ class UserLoginView(APIView):
         """
         
         # Validate input
-        serializer = UserLoginSerializer(data=request.data)
+        serializer = self.serializer_class(data=request.data)
         if not serializer.is_valid():
             return Response(
                 {
@@ -160,14 +160,24 @@ class UserLoginView(APIView):
             two_factor.save()
             # Save OTP log
             OTPLog.objects.create(
+                user=user,
                 two_factor=two_factor,
                 otp_code=otp_code,
                 method='email',
                 status='generated',
                 ip_address=ip_address,
-                user_agent=user_agent
+                user_agent=user_agent,
+                expires_at=two_factor.pending_otp_expires_at
             )
             
+            return Response(
+                {
+                    "message": "OTP sent successfully",
+                    "otp_sent_to": "email",
+                    "expires_in": 300
+                },
+                status=status.HTTP_200_OK
+            )
         except Exception as e:
             return Response(
                 {
@@ -220,7 +230,7 @@ class VerifyLoginOTPView(APIView):
     POST /api/auth/verify-otp/
     """
     permission_classes = [AllowAny]
-    
+    serializer_class = VerifyLoginOTPSerializer
     def post(self, request):
         """
         Verify OTP and complete login
@@ -245,7 +255,7 @@ class VerifyLoginOTPView(APIView):
         """
         
         # Validate input
-        serializer = VerifyLoginOTPSerializer(data=request.data)
+        serializer = self.serializer_class(data=request.data)
         if not serializer.is_valid():
             return Response(
                 {
@@ -465,14 +475,14 @@ class ResendLoginOTPView(APIView):
     POST /api/auth/resend-otp/
     """
     permission_classes = [AllowAny]
-    
+    serializer_class = ResendLoginOTPSerializer
     def post(self, request):
         """
         Resend OTP to user
         
         Request Body:
         {
-            "email": "user@example.com",
+            "email": "user@example.com"
         }
         
         Response (200):
@@ -484,7 +494,7 @@ class ResendLoginOTPView(APIView):
         """
         
         # Validate input
-        serializer = ResendLoginOTPSerializer(data=request.data)
+        serializer = self.serializer_class(data=request.data)
         if not serializer.is_valid():
             return Response(
                 {
@@ -497,7 +507,7 @@ class ResendLoginOTPView(APIView):
         validated_data = serializer.validated_data
         email = validated_data['email']
         
-        try:          
+        try:
             # Get user
             try:
                 user = User.objects.get(email=email)
@@ -509,6 +519,17 @@ class ResendLoginOTPView(APIView):
                     status=status.HTTP_404_NOT_FOUND
                 )
             
+            # Get TwoFactorAuth record
+            try:
+                two_factor = TwoFactorAuth.objects.get(user=user)
+            except TwoFactorAuth.DoesNotExist:
+                return Response(
+                    {
+                        "error": "Two-factor authentication not set up."
+                    },
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+            
             # Generate new OTP
             otp_code = str(random.randint(100000, 999999))
             
@@ -516,23 +537,30 @@ class ResendLoginOTPView(APIView):
             ip_address = self._get_client_ip(request)
             user_agent = request.META.get('HTTP_USER_AGENT', '')
             
-            # Save new OTP
+            # Update pending OTP
             with transaction.atomic():
-                # Invalidate previous unused OTPs
-                LoginOTP.objects.filter(
-                    user=user,
-                    is_used=False
-                ).update(is_used=True)
+                # Mark previous OTP logs as expired
+                two_factor.otp_logs.filter(
+                    status__in=['generated', 'sent', 'failed']
+                ).update(status='expired', failure_reason='New OTP requested')
                 
-                # Create new OTP
-                otp_expires_at = timezone.now() + timedelta(minutes=5)
-                LoginOTP.objects.create(
-                    user=user,
+                # Update TwoFactorAuth record
+                two_factor.pending_otp = otp_code
+                two_factor.pending_method = two_factor.default_method
+                two_factor.pending_otp_created_at = timezone.now()
+                two_factor.pending_otp_expires_at = timezone.now() + timedelta(minutes=5)
+                two_factor.last_otp_sent = timezone.now()
+                two_factor.save()
+                
+                # Create new OTP log
+                OTPLog.objects.create(
+                    two_factor=two_factor,
                     otp_code=otp_code,
-                    otp_type='email',
-                    expires_at=otp_expires_at,
+                    method=two_factor.default_method,
+                    status='generated',
                     ip_address=ip_address,
-                    user_agent=user_agent
+                    user_agent=user_agent,
+                    expires_at=two_factor.pending_otp_expires_at
                 )
             
             # TODO: Send OTP via email
@@ -541,7 +569,7 @@ class ResendLoginOTPView(APIView):
             return Response(
                 {
                     "message": "OTP resent successfully",
-                    "otp_sent_to": "email",
+                    "otp_sent_to": two_factor.default_method,
                     "expires_in": 300,
                     "otp_code": otp_code  # REMOVE IN PRODUCTION
                 },
