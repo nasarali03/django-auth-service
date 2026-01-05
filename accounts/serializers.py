@@ -113,8 +113,8 @@ class UserSerializer(serializers.ModelSerializer):
         model = User
         fields = [
             'id', 'email', 'username', 'first_name', 'last_name', 
-            'full_name', 'phone_number', 'is_active', 'email_verified', 
-            'phone_verified', 'mfa_enabled', 'date_joined', 
+            'full_name', 'phone_number', 'is_active', 
+            'mfa_enabled', 'date_joined', 
             'last_login', 'roles'
         ]
         read_only_fields = fields

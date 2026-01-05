@@ -43,7 +43,6 @@ class UserLoginView(APIView):
         Response (200):
         {
             "message": "OTP sent successfully",
-            "temp_token": "temporary-token-here",
             "otp_sent_to": "email",
             "expires_in": 300
         }
@@ -71,7 +70,7 @@ class UserLoginView(APIView):
         try:
             # Check if user exists
             try:
-                user = User.objects.get(email=email)
+                user = User.objects.get(email=email)  # Changed from TwoFactorAuth to User
             except User.DoesNotExist:
                 # Log failed attempt
                 self._log_login_attempt(
@@ -123,8 +122,14 @@ class UserLoginView(APIView):
                     status=status.HTTP_401_UNAUTHORIZED
                 )
             
-            # Check if email is verified
-            if not user.email_verified:
+            # Get or create TwoFactorAuth record
+            two_factor, created = TwoFactorAuth.objects.get_or_create(
+                user=user,
+                defaults={'default_method': 'email', 'is_enabled': True}
+            )
+            
+            # Check if email is verified from TwoFactorAuth table
+            if not two_factor.is_email_verified:
                 self._log_login_attempt(
                     user=user,
                     email=email,
@@ -140,15 +145,11 @@ class UserLoginView(APIView):
                     status=status.HTTP_403_FORBIDDEN
                 )
             
-            # Generate temporary token for OTP verification
-            two_factor, created = TwoFactorAuth.objects.get_or_create(
-                user=user,
-                defaults={'default_method': 'email', 'is_enabled': True}
-            )   
-            
+            # Generate OTP
             otp_code = self._generate_otp()
             print("otp code is:", otp_code)
             
+            # Update TwoFactorAuth with pending OTP
             two_factor.pending_otp = otp_code
             two_factor.pending_method = 'email'
             two_factor.pending_otp_created_at = timezone.now()
@@ -158,10 +159,11 @@ class UserLoginView(APIView):
                 two_factor.first_otp_sent = timezone.now()
             two_factor.last_otp_sent = timezone.now()
             two_factor.save()
-            # Save OTP log
+            
+            # Create OTP log
             OTPLog.objects.create(
-                user=user,
                 two_factor=two_factor,
+                user=user,
                 otp_code=otp_code,
                 method='email',
                 status='generated',
@@ -170,14 +172,19 @@ class UserLoginView(APIView):
                 expires_at=two_factor.pending_otp_expires_at
             )
             
+            # TODO: Send OTP via email
+            # self._send_otp_email(user, otp_code)
+            
             return Response(
                 {
                     "message": "OTP sent successfully",
                     "otp_sent_to": "email",
-                    "expires_in": 300
+                    "expires_in": 300,
+                    "otp_code": otp_code  # REMOVE IN PRODUCTION
                 },
                 status=status.HTTP_200_OK
             )
+            
         except Exception as e:
             return Response(
                 {
@@ -279,16 +286,7 @@ class VerifyLoginOTPView(APIView):
                         "error": "User not found"
                     },
                     status=status.HTTP_404_NOT_FOUND
-                )
-            
-            # Check if email is verified (defense in depth)
-            if not user.email_verified:
-                return Response(
-                    {
-                        "error": "Email address not verified. Please verify your email before logging in."
-                    },
-                    status=status.HTTP_403_FORBIDDEN
-                )
+                )         
                 
             try:
                 two_factor = TwoFactorAuth.objects.get(user=user)
@@ -429,8 +427,7 @@ class VerifyLoginOTPView(APIView):
         
         # Add custom claims if needed
         refresh['email'] = user.email
-        refresh['email_verified'] = user.email_verified
-        
+               
         # Get access token
         access_token = refresh.access_token
         
@@ -476,6 +473,7 @@ class ResendLoginOTPView(APIView):
     """
     permission_classes = [AllowAny]
     serializer_class = ResendLoginOTPSerializer
+    
     def post(self, request):
         """
         Resend OTP to user
@@ -490,6 +488,13 @@ class ResendLoginOTPView(APIView):
             "message": "OTP resent successfully",
             "otp_sent_to": "email",
             "expires_in": 300
+        }
+        
+        Response (429 - Too Many Requests):
+        {
+            "error": "Please wait before requesting a new OTP",
+            "remaining_time": 120,  # seconds until current OTP expires
+            "expires_at": "2024-01-01T12:05:00Z"
         }
         """
         
@@ -518,7 +523,7 @@ class ResendLoginOTPView(APIView):
                     },
                     status=status.HTTP_404_NOT_FOUND
                 )
-            
+                  
             # Get TwoFactorAuth record
             try:
                 two_factor = TwoFactorAuth.objects.get(user=user)
@@ -530,12 +535,30 @@ class ResendLoginOTPView(APIView):
                     status=status.HTTP_400_BAD_REQUEST
                 )
             
+            # Check if there's a valid pending OTP that hasn't expired
+            if two_factor.is_pending_otp_valid():
+                # Calculate remaining time until expiry
+                remaining_seconds = int((two_factor.pending_otp_expires_at - timezone.now()).total_seconds())
+                
+                return Response(
+                    {
+                        "error": "Please wait before requesting a new OTP. A valid OTP is still active.",
+                        "remaining_time": remaining_seconds,
+                        "expires_at": two_factor.pending_otp_expires_at.isoformat(),
+                        "message": f"Please wait {remaining_seconds} seconds before requesting a new OTP."
+                    },
+                    status=status.HTTP_429_TOO_MANY_REQUESTS
+                )
+            
             # Generate new OTP
             otp_code = str(random.randint(100000, 999999))
             
             # Get client info
             ip_address = self._get_client_ip(request)
             user_agent = request.META.get('HTTP_USER_AGENT', '')
+            
+            # Calculate expiry time (5 minutes from now)
+            otp_expires_at = timezone.now() + timedelta(minutes=5)
             
             # Update pending OTP
             with transaction.atomic():
@@ -548,19 +571,20 @@ class ResendLoginOTPView(APIView):
                 two_factor.pending_otp = otp_code
                 two_factor.pending_method = two_factor.default_method
                 two_factor.pending_otp_created_at = timezone.now()
-                two_factor.pending_otp_expires_at = timezone.now() + timedelta(minutes=5)
+                two_factor.pending_otp_expires_at = otp_expires_at
                 two_factor.last_otp_sent = timezone.now()
                 two_factor.save()
                 
                 # Create new OTP log
                 OTPLog.objects.create(
                     two_factor=two_factor,
+                    user=user,
                     otp_code=otp_code,
                     method=two_factor.default_method,
                     status='generated',
                     ip_address=ip_address,
                     user_agent=user_agent,
-                    expires_at=two_factor.pending_otp_expires_at
+                    expires_at=otp_expires_at
                 )
             
             # TODO: Send OTP via email
@@ -570,7 +594,7 @@ class ResendLoginOTPView(APIView):
                 {
                     "message": "OTP resent successfully",
                     "otp_sent_to": two_factor.default_method,
-                    "expires_in": 300,
+                    "expires_in": 300,  # 5 minutes in seconds
                     "otp_code": otp_code  # REMOVE IN PRODUCTION
                 },
                 status=status.HTTP_200_OK
@@ -593,3 +617,4 @@ class ResendLoginOTPView(APIView):
         else:
             ip = request.META.get('REMOTE_ADDR')
         return ip
+               
